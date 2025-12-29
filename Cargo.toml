@@ -18,16 +18,16 @@ crate-type = [
 
 [dependencies]
 
-ark-circom = { git = "https://github.com/codex-storage/circom-compat.git", rev = "71f1ceb11aef27256", features = ["circom-2", "ethereum"]}
+ark-circom = { git = "https://github.com/rifflabs/circom-compat.git", features = ["ethereum"] }
 
-ark-crypto-primitives = { version = "=0.4.0" }
-ark-ec = { version = "=0.4.1", default-features = false, features = ["parallel"] }
-ark-ff = { version = "=0.4.1", default-features = false, features = ["parallel", "asm"] }
-ark-std = { version = "=0.4.0", default-features = false, features = ["parallel"] }
-ark-bn254 = { version = "=0.4.0" }
-ark-groth16 = { version = "=0.4.0", default-features = false, features = ["parallel"] }
-ark-poly = { version = "=0.4.1", default-features = false, features = ["parallel"] }
-ark-relations = { version = "=0.4.0", default-features = false }
-ark-serialize = { version = "=0.4.1", default-features = false }
+ark-crypto-primitives = { version = "0.5.0" }
+ark-ec = { version = "0.5.0", default-features = false, features = ["parallel"] }
+ark-ff = { version = "0.5.0", default-features = false, features = ["parallel", "asm"] }
+ark-std = { version = "0.5.0", default-features = false, features = ["parallel"] }
+ark-bn254 = { version = "0.5.0" }
+ark-groth16 = { version = "0.5.0", default-features = false, features = ["parallel"] }
+ark-poly = { version = "0.5.0", default-features = false, features = ["parallel"] }
+ark-relations = { version = "0.5.0", default-features = false }
+ark-serialize = { version = "0.5.0", default-features = false }
 ruint = { version = "1.7.0", features = ["serde", "num-bigint", "ark-ff"] }
 num-bigint = "0.4.3"

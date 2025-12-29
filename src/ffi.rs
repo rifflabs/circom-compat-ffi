@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    ffi::{c_char, CStr},
+    ffi::{c_char, CStr, CString},
     fs::File,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::slice_from_raw_parts_mut,
@@ -35,14 +35,16 @@ pub const ERR_SERIALIZE_INPUTS: i32 = 14;
 
 #[derive(Debug, Clone)]
 struct CircomBn254Cfg {
-    cfg: *mut CircomConfig<Bn254>,
+    wasm_path: CString,
+    r1cs_path: CString,
+    sanity_check: bool,
     proving_key: *mut ProvingKey<Bn254>,
     _marker: core::marker::PhantomData<(*mut CircomBn254Cfg, core::marker::PhantomPinned)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CircomBn254 {
-    builder: *mut CircomBuilder<Bn254>,
+    builder: *mut CircomBuilder<Fr>,
     _marker: core::marker::PhantomData<(*mut CircomBn254, core::marker::PhantomPinned)>,
 }
 
@@ -72,20 +74,15 @@ pub unsafe extern "C" fn init_circom_config_with_checks(
     cfg_ptr: &mut *mut CircomBn254Cfg,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut cfg = CircomConfig::<Bn254>::new(
-            CStr::from_ptr(wasm_path)
-                .to_str()
-                .map_err(|_| ERR_WASM_PATH)
-                .unwrap(),
-            CStr::from_ptr(r1cs_path)
-                .to_str()
-                .map_err(|_| ERR_R1CS_PATH)
-                .unwrap(),
-        )
-        .map_err(|_| ERR_CIRCOM_BUILDER)
-        .unwrap();
+        let wasm_path_str = CStr::from_ptr(wasm_path)
+            .to_str()
+            .map_err(|_| ERR_WASM_PATH)
+            .unwrap();
+        let r1cs_path_str = CStr::from_ptr(r1cs_path)
+            .to_str()
+            .map_err(|_| ERR_R1CS_PATH)
+            .unwrap();
 
-        cfg.sanity_check = sanity_check;
         let proving_key = if !zkey_path.is_null() {
             let mut file = File::open(
                 CStr::from_ptr(zkey_path)
@@ -100,15 +97,21 @@ pub unsafe extern "C" fn init_circom_config_with_checks(
                 .unwrap()
                 .0
         } else {
+            // Create a temporary config just for setup
+            let cfg = CircomConfig::<Fr>::new(wasm_path_str, r1cs_path_str)
+                .map_err(|_| ERR_CIRCOM_BUILDER)
+                .unwrap();
             let mut rng = thread_rng();
-            let builder = CircomBuilder::new(cfg.clone());
+            let builder = CircomBuilder::new(cfg);
             GrothBn::generate_random_parameters_with_reduction::<_>(builder.setup(), &mut rng)
                 .map_err(|_| ERR_UNKNOWN)
                 .unwrap()
         };
 
         let circom_bn254_cfg = CircomBn254Cfg {
-            cfg: Box::into_raw(Box::new(cfg)),
+            wasm_path: CString::new(wasm_path_str).unwrap(),
+            r1cs_path: CString::new(r1cs_path_str).unwrap(),
+            sanity_check,
             proving_key: Box::into_raw(Box::new(proving_key)),
             _marker: std::marker::PhantomData,
         };
@@ -139,7 +142,17 @@ pub unsafe extern "C" fn init_circom_compat(
     ctx_ptr: &mut *mut CircomCompatCtx,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let builder = CircomBuilder::new((*(*cfg_ptr).cfg).clone()); // clone the config
+        let cfg_ref = &*cfg_ptr;
+        // Create a new CircomConfig from the stored paths
+        let mut cfg = CircomConfig::<Fr>::new(
+            cfg_ref.wasm_path.to_str().unwrap(),
+            cfg_ref.r1cs_path.to_str().unwrap(),
+        )
+        .map_err(|_| ERR_CIRCOM_BUILDER)
+        .unwrap();
+        cfg.sanity_check = cfg_ref.sanity_check;
+
+        let builder = CircomBuilder::new(cfg);
         let circom_bn254 = CircomBn254 {
             builder: Box::into_raw(Box::new(builder)),
             _marker: core::marker::PhantomData,
@@ -161,13 +174,15 @@ pub unsafe extern "C" fn init_circom_compat(
 #[no_mangle]
 #[allow(private_interfaces)]
 pub unsafe extern "C" fn release_circom_compat(ctx_ptr: &mut *mut CircomCompatCtx) {
-    if !ctx_ptr.is_null() {
-        let ctx = &mut Box::from_raw(*ctx_ptr);
+    if !ctx_ptr.is_null() && !(*ctx_ptr).is_null() {
+        let ctx = Box::from_raw(*ctx_ptr);
 
         if !ctx.circom.is_null() {
-            let circom = &mut Box::from_raw(ctx.circom);
-            let builder = Box::from_raw(circom.builder);
-            drop(builder);
+            let circom = Box::from_raw(ctx.circom);
+            // Builder might be null if it was consumed by prove_circuit or get_pub_inputs
+            if !circom.builder.is_null() {
+                drop(Box::from_raw(circom.builder));
+            }
         }
 
         *ctx_ptr = std::ptr::null_mut();
@@ -179,8 +194,7 @@ pub unsafe extern "C" fn release_circom_compat(ctx_ptr: &mut *mut CircomCompatCt
 pub unsafe extern "C" fn release_cfg(cfg_ptr: &mut *mut CircomBn254Cfg) {
     if !cfg_ptr.is_null() && !(*cfg_ptr).is_null() {
         let cfg = Box::from_raw(*cfg_ptr);
-        drop(Box::from_raw((*cfg).proving_key));
-        drop(Box::from_raw((*cfg).cfg));
+        drop(Box::from_raw(cfg.proving_key));
         drop(cfg);
         *cfg_ptr = std::ptr::null_mut();
     }
@@ -237,8 +251,15 @@ pub unsafe extern "C" fn prove_circuit(
         let proving_key = (*(*cfg_ptr).proving_key).clone();
         let mut rng = thread_rng();
 
-        let circuit = (*circom.builder)
-            .clone()
+        // Take ownership of the builder (context becomes invalid after this)
+        let builder_ptr = circom.builder;
+        if builder_ptr.is_null() {
+            panic!("Builder already consumed");
+        }
+        circom.builder = std::ptr::null_mut();
+        let builder = *Box::from_raw(builder_ptr);
+
+        let circuit = builder
             .build()
             .map_err(|_| ERR_CIRCOM_BUILDER)
             .unwrap();
@@ -263,8 +284,16 @@ pub unsafe extern "C" fn get_pub_inputs(
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let circom = &mut *to_circom(ctx_ptr);
-        let circuit = (*circom.builder)
-            .clone()
+
+        // Take ownership of the builder (context becomes invalid after this)
+        let builder_ptr = circom.builder;
+        if builder_ptr.is_null() {
+            panic!("Builder already consumed");
+        }
+        circom.builder = std::ptr::null_mut();
+        let builder = *Box::from_raw(builder_ptr);
+
+        let circuit = builder
             .build()
             .map_err(|_| ERR_CIRCOM_BUILDER)
             .unwrap();
